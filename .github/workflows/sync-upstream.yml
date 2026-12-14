@@ -4,39 +4,70 @@ on:
   schedule:
     - cron: '30 2 * * *'
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/sync-upstream.yml'
 
 permissions:
   contents: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Check out fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           fetch-depth: 0
 
-      - name: Sync upstream main
+      - name: Merge upstream while preserving fork workflows
         id: sync
+        env:
+          UPSTREAM_REPOSITORY: 7Sageer/sublink-worker
+        shell: bash
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/7Sageer/sublink-worker.git
-          git fetch upstream main
-          git checkout -B main origin/main
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
 
-          BEFORE=$(git rev-parse HEAD)
-          git merge --no-edit upstream/main
-          AFTER=$(git rev-parse HEAD)
-
-          if [ "$BEFORE" = "$AFTER" ]; then
-            echo "No upstream updates found."
-            echo "updated=false" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Fork main already contains the latest upstream commit."
+              echo "updated=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          git push origin main
+          if ! git merge --no-commit --no-ff upstream/main; then
+            if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+              echo "Unable to start the upstream merge." >&2
+              exit 1
+            fi
+          fi
+
+          # Keep the fork workflow files exactly as they were before merging.
+          git restore --source=HEAD --staged --worktree -- .github/workflows
+          unresolved="$(git diff --name-only --diff-filter=U)"
+          if [[ -n "$unresolved" ]]; then
+            printf "Upstream conflicts require review:\n%s\n" "$unresolved" >&2
+            git merge --abort
+            exit 1
+          fi
+          if ! git diff --cached --quiet HEAD -- .github/workflows; then
+            echo "Refusing to alter fork workflows." >&2
+            git merge --abort
+            exit 1
+          fi
+
+          git commit -m "chore: sync upstream (preserve fork workflows)"
+          git push origin HEAD:main
           echo "updated=true" >> "$GITHUB_OUTPUT"
 
       - name: Trigger Cloudflare deployment
